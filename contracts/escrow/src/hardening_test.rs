@@ -7,6 +7,7 @@ use crate::{
     STALLED_DISPUTE_GRACE_SECONDS,
 };
 use soroban_sdk::{
+    contract, contractimpl, contracttype,
     testutils::{Address as _, Events as _, Ledger},
     token::{Client as TokenClient, StellarAssetClient},
     Address, Env, Event as _, Vec,
@@ -116,4 +117,119 @@ fn freelancer_splits_a_stalled_dispute_once_after_the_grace_period() {
     assert!(f.c().try_claim_stalled_dispute(&id).is_err());
     assert!(f.c().try_reclaim_after_dispute_timeout(&id).is_err());
     assert!(f.c().try_resolve(&id, &500, &500).is_err());
+}
+
+// ---------------------------------------------------------------------------
+// hostile tokens
+// ---------------------------------------------------------------------------
+
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum Behaviour {
+    Honest,
+    Refuse,
+    TakeFee,
+    Reenter,
+}
+
+#[contracttype]
+pub enum TokenKey {
+    Behaviour,
+    Target,
+    Balance(Address),
+}
+
+#[contract]
+pub struct HostileToken;
+
+#[contractimpl]
+impl HostileToken {
+    pub fn arm(env: Env, behaviour: Behaviour, escrow: Address, escrow_id: u64) {
+        env.storage()
+            .instance()
+            .set(&TokenKey::Behaviour, &behaviour);
+        env.storage()
+            .instance()
+            .set(&TokenKey::Target, &(escrow, escrow_id));
+    }
+
+    pub fn mint(env: Env, to: Address, amount: i128) {
+        env.storage()
+            .persistent()
+            .set(&TokenKey::Balance(to), &amount);
+    }
+
+    pub fn balance(env: Env, id: Address) -> i128 {
+        env.storage()
+            .persistent()
+            .get(&TokenKey::Balance(id))
+            .unwrap_or(0)
+    }
+
+    pub fn transfer(env: Env, from: Address, to: Address, amount: i128) {
+        let behaviour: Behaviour = env
+            .storage()
+            .instance()
+            .get(&TokenKey::Behaviour)
+            .unwrap_or(Behaviour::Honest);
+        let mut received = amount;
+        match behaviour {
+            Behaviour::Honest => {}
+            Behaviour::Refuse => panic!("transfer refused"),
+            Behaviour::TakeFee => received -= 1,
+            Behaviour::Reenter => {
+                let (escrow, id): (Address, u64) =
+                    env.storage().instance().get(&TokenKey::Target).unwrap();
+                EscrowContractClient::new(&env, &escrow).release_milestone(&id, &1);
+            }
+        }
+        let sent = Self::balance(env.clone(), from.clone()) - amount;
+        Self::mint(env.clone(), from, sent);
+        let held = Self::balance(env.clone(), to.clone()) + received;
+        Self::mint(env, to, held);
+    }
+}
+
+/// An escrow created on a hostile token that starts out behaving.
+fn hostile(f: &Fx) -> (HostileTokenClient<'_>, u64) {
+    let address = f.env.register(HostileToken, ());
+    let token = HostileTokenClient::new(&f.env, &address);
+    token.mint(&f.client, &1_000);
+    (token, f.created(&address))
+}
+
+#[test]
+fn a_refused_transfer_leaves_the_escrow_unfunded() {
+    let f = setup();
+    let (token, id) = hostile(&f);
+    token.arm(&Behaviour::Refuse, &f.escrow, &id);
+
+    assert!(f.c().try_fund(&id).is_err());
+    assert_eq!(f.c().get(&id).status, EscrowStatus::Created);
+}
+
+#[test]
+fn a_fee_on_transfer_token_cannot_fund() {
+    let f = setup();
+    let (token, id) = hostile(&f);
+    token.arm(&Behaviour::TakeFee, &f.escrow, &id);
+
+    let res = f.c().try_fund(&id);
+    assert!(matches!(res, Err(Ok(EscrowError::UnsupportedToken))));
+    assert_eq!(f.c().get(&id).status, EscrowStatus::Created);
+    assert_eq!(token.balance(&f.client), 1_000);
+}
+
+#[test]
+fn a_reentrant_token_cannot_release_twice() {
+    let f = setup();
+    let (token, id) = hostile(&f);
+    f.c().fund(&id);
+    token.arm(&Behaviour::Reenter, &f.escrow, &id);
+
+    assert!(f.c().try_release_milestone(&id, &0).is_err());
+    let data = f.c().get(&id);
+    assert!(!data.milestones.get(0).unwrap().released);
+    assert!(!data.milestones.get(1).unwrap().released);
+    assert_eq!(token.balance(&f.freelancer), 0);
 }

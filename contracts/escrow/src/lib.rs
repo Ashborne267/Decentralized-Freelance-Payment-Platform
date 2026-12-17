@@ -815,11 +815,13 @@ impl EscrowContract {
 
         // Interaction: move the full amount into this contract.
         let contract = env.current_contract_address();
-        token::Client::new(&env, &escrow.token).transfer(
-            &escrow.client,
-            &contract,
-            &escrow.total_amount,
-        );
+        let token = token::Client::new(&env, &escrow.token);
+        let before = token.balance(&contract);
+        token.transfer(&escrow.client, &contract, &escrow.total_amount);
+        // A fee-on-transfer token would leave the escrow underfunded.
+        if token.balance(&contract).checked_sub(before) != Some(escrow.total_amount) {
+            return Err(EscrowError::UnsupportedToken);
+        }
 
         Funded {
             client: escrow.client.clone(),

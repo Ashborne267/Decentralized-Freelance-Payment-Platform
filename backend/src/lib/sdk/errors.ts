@@ -1,4 +1,4 @@
-/** `EscrowError` discriminants from contracts/interface/src/lib.rs (1–26). */
+/** `EscrowError` discriminants from contracts/interface/src/lib.rs (1–27). */
 export const ESCROW_ERROR_MESSAGES: Readonly<Record<number, string>> = {
   1: "This escrow could not be found.",
   2: "This action is not allowed in the escrow's current state.",
@@ -26,6 +26,7 @@ export const ESCROW_ERROR_MESSAGES: Readonly<Record<number, string>> = {
   24: "You have reached the maximum number of active disputes.",
   25: "The dispute bond must not be negative.",
   26: "This dispute has no bond to forfeit.",
+  27: "This token is not supported: it delivered a different amount than was sent.",
 };
 
 /** `DisputeError` discriminants from contracts/dispute/src/lib.rs (1–16). */
