@@ -55,6 +55,9 @@ const DEFAULT_DISPUTE_TIMEOUT_SECONDS: u64 = 7 * 24 * 60 * 60;
 /// deposited funds until a dispute is raised, so `create` caps the distance
 /// between the current ledger time and the requested deadline.
 pub const MAX_ESCROW_DURATION_SECONDS: u64 = 365 * 24 * 60 * 60;
+/// Time after the dispute deadline during which only the client can act,
+/// before the freelancer may settle a stalled dispute.
+pub const STALLED_DISPUTE_GRACE_SECONDS: u64 = 7 * 24 * 60 * 60;
 /// Maximum number of milestones per escrow. Keeps every loop within the
 /// Soroban CPU budget and prevents `resolve`/`remaining` from being blocked
 /// by an unbounded list. Must match the cap enforced by the frontend.
@@ -1115,11 +1118,48 @@ impl EscrowContract {
             .ok_or(EscrowError::NotInitialized)?;
         dispute_contract.require_auth();
 
-        let mut escrow = Self::load(&env, escrow_id)?;
+        let escrow = Self::load(&env, escrow_id)?;
         if escrow.status != EscrowStatus::Disputed {
             return Err(EscrowError::InvalidStatus);
         }
         validate_resolution_split(Self::remaining(&escrow)?, client_share, freelancer_share)?;
+        Self::settle(&env, escrow_id, escrow, client_share, freelancer_share)
+    }
+
+    /// Default settlement for a dispute nobody ever ruled on: the funds still
+    /// held are split equally, the odd unit going to the freelancer.
+    ///
+    /// Freelancer only, and only once [`STALLED_DISPUTE_GRACE_SECONDS`] have
+    /// passed after the dispute deadline. Until then, and afterwards until this
+    /// is called, the client can still use `reclaim_after_dispute_timeout`.
+    pub fn claim_stalled_dispute(env: Env, escrow_id: u64) -> Result<(), EscrowError> {
+        Self::require_not_paused(&env)?;
+        let escrow = Self::load(&env, escrow_id)?;
+        escrow.freelancer.require_auth();
+        if escrow.status != EscrowStatus::Disputed {
+            return Err(EscrowError::InvalidStatus);
+        }
+        let claimable_after = Self::load_dispute_deadline(&env, escrow_id)
+            .ok_or(EscrowError::NotInitialized)?
+            .checked_add(STALLED_DISPUTE_GRACE_SECONDS)
+            .ok_or(EscrowError::Overflow)?;
+        if env.ledger().timestamp() <= claimable_after {
+            return Err(EscrowError::DisputeTimeoutNotReached);
+        }
+        let held = Self::remaining(&escrow)?;
+        let client_share = held / 2;
+        Self::settle(&env, escrow_id, escrow, client_share, held - client_share)
+    }
+
+    /// Distribute a `Disputed` escrow. The caller checks authority and shares.
+    fn settle(
+        env: &Env,
+        escrow_id: u64,
+        mut escrow: EscrowData,
+        client_share: i128,
+        freelancer_share: i128,
+    ) -> Result<(), EscrowError> {
+        let env = env.clone();
         let (initiator, bond) = Self::take_dispute_bond(&env, escrow_id);
         Self::release_active_count(&env, &initiator);
 

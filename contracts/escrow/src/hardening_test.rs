@@ -2,10 +2,13 @@
 
 #![cfg(test)]
 
-use crate::{EscrowContract, EscrowContractClient, Milestone, MilestoneSettled};
+use crate::{
+    EscrowContract, EscrowContractClient, EscrowError, EscrowStatus, Milestone, MilestoneSettled,
+    STALLED_DISPUTE_GRACE_SECONDS,
+};
 use soroban_sdk::{
     testutils::{Address as _, Events as _, Ledger},
-    token::StellarAssetClient,
+    token::{Client as TokenClient, StellarAssetClient},
     Address, Env, Event as _, Vec,
 };
 
@@ -85,4 +88,32 @@ fn resolve_reports_what_each_milestone_had_already_paid() {
         .to_xdr(&f.env, &f.escrow);
         assert!(events.events().contains(&expected));
     }
+}
+
+#[test]
+fn freelancer_splits_a_stalled_dispute_once_after_the_grace_period() {
+    let f = setup();
+    let id = f.funded();
+    f.c().open_dispute(&id, &f.client);
+    let claimable_after = f.c().dispute_deadline(&id) + STALLED_DISPUTE_GRACE_SECONDS;
+
+    f.env.ledger().set_timestamp(claimable_after);
+    let res = f.c().try_claim_stalled_dispute(&id);
+    assert!(matches!(
+        res,
+        Err(Ok(EscrowError::DisputeTimeoutNotReached))
+    ));
+
+    f.env.ledger().set_timestamp(claimable_after + 1);
+    f.c().claim_stalled_dispute(&id);
+    let token = TokenClient::new(&f.env, &f.token);
+    assert_eq!(token.balance(&f.freelancer), 500);
+    assert_eq!(token.balance(&f.client), 9_500);
+    assert_eq!(token.balance(&f.escrow), 0);
+    assert_eq!(f.c().get(&id).status, EscrowStatus::Completed);
+
+    // Neither a late ruling nor the client reclaim can pay a second time.
+    assert!(f.c().try_claim_stalled_dispute(&id).is_err());
+    assert!(f.c().try_reclaim_after_dispute_timeout(&id).is_err());
+    assert!(f.c().try_resolve(&id, &500, &500).is_err());
 }

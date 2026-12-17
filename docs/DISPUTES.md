@@ -354,3 +354,13 @@ member calls `dispute.approve` with the **same** shares before anyone calls
 The initial timeout defaults to seven days and is stored in escrow instance
 storage. `escrow.dispute_timeout_seconds()` reads the current value;
 `escrow.set_dispute_timeout(timeout_seconds)` changes it for future disputes.
+
+## Stalled disputes
+
+If the panel never rules, the client can take back the held funds with
+`reclaim_after_dispute_timeout` once the dispute deadline passes. If the
+client has not done so 7 days later, the freelancer can call
+`claim_stalled_dispute`, which splits the held funds equally (the odd unit
+goes to the freelancer), returns the dispute bond and emits `resolved`.
+Whichever call lands first ends the dispute, so a late `arbitrate` or a
+second claim fails and nothing is paid twice.
