@@ -29,7 +29,7 @@ export const ESCROW_ERROR_MESSAGES: Readonly<Record<number, string>> = {
   27: "This token is not supported: it delivered a different amount than was sent.",
 };
 
-/** `DisputeError` discriminants from contracts/dispute/src/lib.rs (1–16). */
+/** `DisputeError` discriminants from contracts/dispute/src/lib.rs (1–18). */
 export const DISPUTE_ERROR_MESSAGES: Readonly<Record<number, string>> = {
   1: "This dispute could not be found.",
   2: "This dispute contract is already initialized.",
@@ -47,6 +47,8 @@ export const DISPUTE_ERROR_MESSAGES: Readonly<Record<number, string>> = {
   14: "Dispute actions are temporarily paused.",
   15: "That arbitrator is already on the panel.",
   16: "That arbitrator is not on the panel.",
+  17: "The proposed payout does not match the remaining escrow balance.",
+  18: "The dispute reason is blank or longer than 1000 bytes.",
 };
 
 /** `ReputationError` discriminants from contracts/reputation/src/lib.rs (1–10). */

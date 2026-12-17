@@ -6,12 +6,12 @@
 #![cfg(test)]
 
 use crate::{
-    Approved, ArbitratorAdded, ArbitratorRemoved, DisputeContract, DisputeContractClient,
-    DisputeError, DisputeStatus, ThresholdUpdated,
+    Approved, ArbitratorAdded, ArbitratorRemoved, DataKey, DisputeContract, DisputeContractClient,
+    DisputeError, DisputeStatus, ThresholdUpdated, TTL_EXTEND_TO, TTL_THRESHOLD,
 };
 use escrow::{EscrowContract, EscrowContractClient, Milestone};
 use soroban_sdk::{
-    testutils::{Address as _, Events as _, Ledger},
+    testutils::{storage::Persistent as _, Address as _, Events as _, Ledger},
     token::{Client as TokenClient, StellarAssetClient},
     Address, BytesN, Env, Event as _, String, Vec,
 };
@@ -63,8 +63,8 @@ fn setup_panel(arbitrator_count: u32, threshold: u32) -> Fx {
     }
     let admin = Address::generate(&env);
 
-    let escrow = env.register(EscrowContract, ());
-    let dispute = env.register(DisputeContract, ());
+    let escrow = env.register(EscrowContract, (&admin,));
+    let dispute = env.register(DisputeContract, (&admin,));
 
     EscrowContractClient::new(&env, &escrow).init(&admin, &dispute);
     DisputeContractClient::new(&env, &dispute).init(&admin, &arbitrators, &threshold);
@@ -152,11 +152,27 @@ fn init_twice_is_rejected() {
 }
 
 #[test]
+fn init_rejects_a_front_runner() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let admin = Address::generate(&env);
+    let dispute = env.register(DisputeContract, (&admin,));
+    let client = DisputeContractClient::new(&env, &dispute);
+    let attacker = Address::generate(&env);
+    let mut panel = Vec::new(&env);
+    panel.push_back(attacker.clone());
+    let res = client.try_init(&attacker, &panel, &1);
+    assert!(matches!(res, Err(Ok(DisputeError::Unauthorized))));
+    // The deployer can still initialize afterwards.
+    client.init(&admin, &panel, &1);
+}
+
+#[test]
 fn init_rejects_empty_panel() {
     let env = Env::default();
     env.mock_all_auths();
-    let dispute = env.register(DisputeContract, ());
     let admin = Address::generate(&env);
+    let dispute = env.register(DisputeContract, (&admin,));
     let res =
         DisputeContractClient::new(&env, &dispute).try_init(&admin, &Vec::<Address>::new(&env), &1);
     assert!(matches!(res, Err(Ok(DisputeError::InvalidPanel))));
@@ -166,8 +182,8 @@ fn init_rejects_empty_panel() {
 fn init_rejects_duplicate_panel_members() {
     let env = Env::default();
     env.mock_all_auths();
-    let dispute = env.register(DisputeContract, ());
     let admin = Address::generate(&env);
+    let dispute = env.register(DisputeContract, (&admin,));
     let arbitrator = Address::generate(&env);
     let mut panel = Vec::new(&env);
     panel.push_back(arbitrator.clone());
@@ -181,8 +197,8 @@ fn init_rejects_duplicate_panel_members() {
 fn init_rejects_bad_threshold() {
     let env = Env::default();
     env.mock_all_auths();
-    let dispute = env.register(DisputeContract, ());
     let admin = Address::generate(&env);
+    let dispute = env.register(DisputeContract, (&admin,));
     let advocate = Address::generate(&env);
     let mut panel = Vec::new(&env);
     panel.push_back(advocate);
@@ -197,8 +213,8 @@ fn init_rejects_bad_threshold() {
 #[should_panic]
 fn init_requires_admin_auth() {
     let env = Env::default();
-    let dispute = env.register(DisputeContract, ());
     let admin = Address::generate(&env);
+    let dispute = env.register(DisputeContract, (&admin,));
     let mut panel = Vec::new(&env);
     panel.push_back(Address::generate(&env));
     DisputeContractClient::new(&env, &dispute).init(&admin, &panel, &1);
@@ -289,7 +305,7 @@ fn rejected_set_threshold_emits_no_event() {
 fn set_panel_before_init_is_rejected() {
     let env = Env::default();
     env.mock_all_auths();
-    let dispute = env.register(DisputeContract, ());
+    let dispute = env.register(DisputeContract, (Address::generate(&env),));
     let mut panel = Vec::new(&env);
     panel.push_back(Address::generate(&env));
     let res = DisputeContractClient::new(&env, &dispute).try_set_panel(&panel, &1);
@@ -406,7 +422,7 @@ fn two_escrow_contracts_can_each_raise_for_the_same_escrow_id() {
 
     // A second, unrelated escrow contract — a redeploy, or a staging instance —
     // whose first escrow happens to get the same id.
-    let escrow2 = f.env.register(EscrowContract, ());
+    let escrow2 = f.env.register(EscrowContract, (&f.arbitrator(),));
     EscrowContractClient::new(&f.env, &escrow2).init(&f.arbitrator(), &f.dispute);
     let ec2 = EscrowContractClient::new(&f.env, &escrow2);
     let id2 = ec2.create(
@@ -576,15 +592,47 @@ fn arbitrate_ignores_approvals_for_a_different_split() {
 }
 
 #[test]
-fn arbitrate_with_invalid_shares_is_rejected_by_escrow() {
+fn raise_rejects_blank_or_oversized_reasons() {
+    let f = setup();
+    let id = f.disputed();
+    let too_long = [b'a'; 1_001];
+    let too_long = core::str::from_utf8(&too_long).unwrap();
+    for text in ["", " \t\r\n ", too_long] {
+        let reason = String::from_str(&f.env, text);
+        let res = f
+            .dispute_client()
+            .try_raise(&id, &f.escrow, &f.client, &reason);
+        assert!(matches!(res, Err(Ok(DisputeError::InvalidReason))));
+    }
+    // Exactly at the cap is accepted.
+    let reason = String::from_str(&f.env, &too_long[..1_000]);
+    f.dispute_client().raise(&id, &f.escrow, &f.client, &reason);
+}
+
+#[test]
+fn approve_rejects_shares_that_do_not_match_the_balance() {
     let f = setup();
     let (_, dispute_id) = f.raised();
-    // 400 + 400 != 1000 held in escrow; the panel approves, escrow rejects.
-    f.dispute_client()
-        .approve(&dispute_id, &f.arbitrator(), &400, &400);
-    let res = f.dispute_client().try_arbitrate(&dispute_id, &400, &400);
-    assert!(matches!(res, Err(Ok(DisputeError::EscrowRejected))));
-    // Nothing moved.
+    let arbitrator = f.arbitrator();
+    // 1000 is held in escrow: short, over, and negative splits are all refused.
+    for (client_share, freelancer_share) in [(400, 400), (600, 600), (-1, 1_001)] {
+        let res = f.dispute_client().try_approve(
+            &dispute_id,
+            &arbitrator,
+            &client_share,
+            &freelancer_share,
+        );
+        assert!(matches!(res, Err(Ok(DisputeError::InvalidShares))));
+    }
+    let res = f
+        .dispute_client()
+        .try_approve(&dispute_id, &arbitrator, &i128::MAX, &1);
+    assert!(matches!(res, Err(Ok(DisputeError::Overflow))));
+
+    assert_eq!(
+        f.dispute_client().get(&dispute_id).status,
+        DisputeStatus::Raised
+    );
     assert_eq!(f.balance(&f.escrow), 1_000);
 }
 
@@ -799,7 +847,7 @@ fn remove_arbitrator_requires_admin_auth() {
 fn staged_panel_changes_before_init_are_rejected() {
     let env = Env::default();
     env.mock_all_auths();
-    let dispute = env.register(DisputeContract, ());
+    let dispute = env.register(DisputeContract, (Address::generate(&env),));
     let client = DisputeContractClient::new(&env, &dispute);
     let who = Address::generate(&env);
     assert!(matches!(
@@ -835,7 +883,7 @@ fn panel_version_tracks_set_panel_and_removal() {
 #[test]
 fn panel_version_before_init_is_rejected() {
     let env = Env::default();
-    let dispute = env.register(DisputeContract, ());
+    let dispute = env.register(DisputeContract, (Address::generate(&env),));
     let res = DisputeContractClient::new(&env, &dispute).try_panel_version();
     assert!(matches!(res, Err(Ok(DisputeError::NotInitialized))));
 }
@@ -896,6 +944,45 @@ fn approval_after_panel_rotation_uses_new_panel_version() {
     );
 }
 
+#[test]
+fn votes_and_rulings_are_refused_after_a_timeout_refund() {
+    let f = setup();
+    let (escrow_id, dispute_id) = f.raised();
+    let deadline = f.escrow_client().dispute_deadline(&escrow_id);
+    f.env.ledger().set_timestamp(deadline + 1);
+    f.escrow_client().reclaim_after_dispute_timeout(&escrow_id);
+
+    let vote = f
+        .dispute_client()
+        .try_approve(&dispute_id, &f.arbitrator(), &1_000, &0);
+    assert!(matches!(vote, Err(Ok(DisputeError::EscrowNotDisputed))));
+    let ruling = f.dispute_client().try_arbitrate(&dispute_id, &1_000, &0);
+    assert!(matches!(ruling, Err(Ok(DisputeError::EscrowNotDisputed))));
+}
+
+#[test]
+fn dispute_for_extends_the_lookup_ttl() {
+    use crate::DataKey;
+    use soroban_sdk::testutils::storage::Persistent as _;
+
+    let f = setup();
+    let (escrow_id, dispute_id) = f.raised();
+    // Age the entry below the 30 day threshold.
+    f.env
+        .ledger()
+        .with_mut(|ledger| ledger.sequence_number += 70 * 17_280);
+
+    assert_eq!(
+        f.dispute_client().dispute_for(&f.escrow, &escrow_id),
+        dispute_id
+    );
+    let key = DataKey::EscrowDispute(f.escrow.clone(), escrow_id);
+    let ttl = f
+        .env
+        .as_contract(&f.dispute, || f.env.storage().persistent().get_ttl(&key));
+    assert_eq!(ttl, 90 * 17_280);
+}
+
 // ---------------------------------------------------------------------------
 // set_code (upgradeability)
 // ---------------------------------------------------------------------------
@@ -904,7 +991,7 @@ fn approval_after_panel_rotation_uses_new_panel_version() {
 fn set_code_before_init_is_rejected() {
     let env = Env::default();
     env.mock_all_auths();
-    let dispute = env.register(DisputeContract, ());
+    let dispute = env.register(DisputeContract, (Address::generate(&env),));
     let hash = BytesN::from_array(&env, &[7u8; 32]);
     let res = DisputeContractClient::new(&env, &dispute).try_set_code(&hash);
     assert!(matches!(res, Err(Ok(DisputeError::NotInitialized))));
@@ -956,6 +1043,179 @@ proptest::proptest! {
             Err(EscrowError::InvalidShares)
         );
     }
+}
+
+// ---------------------------------------------------------------------------
+// persistent entry TTL and archival behavior
+// ---------------------------------------------------------------------------
+// The test host restores/keeps expired persistent entries rather than evicting
+// them, so actual archival is simulated by removing a persistent key. TTL
+// refresh itself is tested by advancing the ledger sequence until an entry is
+// below the refresh threshold but still live (the same approach as escrow's
+// dispute-deadline TTL tests).
+
+/// TTL of `key` in the dispute contract's persistent storage.
+fn persistent_ttl(f: &Fx, key: &DataKey) -> u32 {
+    f.env
+        .as_contract(&f.dispute, || f.env.storage().persistent().get_ttl(key))
+}
+
+/// Move the ledger forward until `key`'s TTL sits below the refresh threshold,
+/// leaving it still live. Returns the reduced TTL.
+fn age_below_ttl_threshold(f: &Fx, key: &DataKey) -> u32 {
+    let ttl = persistent_ttl(f, key);
+    assert!(ttl > TTL_THRESHOLD, "entry should start with TTL headroom");
+    let seq = f.env.ledger().sequence();
+    f.env
+        .ledger()
+        .set_sequence_number(seq + (ttl - TTL_THRESHOLD) + 1);
+    let low = persistent_ttl(f, key);
+    assert!(low < TTL_THRESHOLD, "entry should now need a refresh");
+    low
+}
+
+/// Simulate an archived/missing persistent entry.
+fn remove_persistent(f: &Fx, key: &DataKey) {
+    f.env
+        .as_contract(&f.dispute, || f.env.storage().persistent().remove(key));
+}
+
+fn assert_ttl_refreshed(renewed: u32, previous: u32) {
+    assert!(
+        renewed > previous,
+        "read/write should extend the TTL, not leave it stale"
+    );
+    assert!(renewed >= TTL_THRESHOLD);
+    assert!(renewed <= TTL_EXTEND_TO);
+}
+
+#[test]
+fn raise_sets_ttl_on_dispute_and_escrow_mapping() {
+    let f = setup();
+    let (escrow_id, dispute_id) = f.raised();
+
+    let dispute_ttl = persistent_ttl(&f, &DataKey::Dispute(dispute_id));
+    assert!(dispute_ttl >= TTL_THRESHOLD);
+    assert!(dispute_ttl <= TTL_EXTEND_TO);
+
+    let mapping_ttl = persistent_ttl(&f, &DataKey::EscrowDispute(f.escrow.clone(), escrow_id));
+    assert!(mapping_ttl >= TTL_THRESHOLD);
+    assert!(mapping_ttl <= TTL_EXTEND_TO);
+}
+
+#[test]
+fn get_extends_dispute_ttl_when_read_below_threshold() {
+    let f = setup();
+    let (escrow_id, dispute_id) = f.raised();
+    let key = DataKey::Dispute(dispute_id);
+
+    let low = age_below_ttl_threshold(&f, &key);
+    let dispute = f.dispute_client().get(&dispute_id);
+    assert_eq!(dispute.escrow_id, escrow_id);
+    assert_ttl_refreshed(persistent_ttl(&f, &key), low);
+}
+
+#[test]
+fn dispute_for_extends_mapping_ttl_when_read_below_threshold() {
+    let f = setup();
+    let (escrow_id, dispute_id) = f.raised();
+    let key = DataKey::EscrowDispute(f.escrow.clone(), escrow_id);
+
+    let low = age_below_ttl_threshold(&f, &key);
+    let found = f.dispute_client().dispute_for(&f.escrow, &escrow_id);
+    assert_eq!(found, dispute_id);
+    assert_ttl_refreshed(persistent_ttl(&f, &key), low);
+}
+
+#[test]
+fn approve_sets_and_refreshes_approval_ttl() {
+    let f = setup_panel(2, 1);
+    let (_, dispute_id) = f.raised();
+    let arbitrator = f.arbitrator();
+    let key = DataKey::Approval(dispute_id, 0, arbitrator.clone());
+
+    f.dispute_client()
+        .approve(&dispute_id, &arbitrator, &400, &600);
+    let initial = persistent_ttl(&f, &key);
+    assert!(initial >= TTL_THRESHOLD);
+    assert!(initial <= TTL_EXTEND_TO);
+
+    let low = age_below_ttl_threshold(&f, &key);
+    // Re-approving is a write to the same approval key and must refresh it.
+    f.dispute_client()
+        .approve(&dispute_id, &arbitrator, &500, &500);
+    assert_ttl_refreshed(persistent_ttl(&f, &key), low);
+}
+
+#[test]
+fn arbitrate_extends_approval_ttl_before_counting_it() {
+    let f = setup();
+    let (escrow_id, dispute_id) = f.raised();
+    let arbitrator = f.arbitrator();
+    f.dispute_client()
+        .approve(&dispute_id, &arbitrator, &400, &600);
+    let key = DataKey::Approval(dispute_id, 0, arbitrator);
+
+    let low = age_below_ttl_threshold(&f, &key);
+    f.dispute_client().arbitrate(&dispute_id, &400, &600);
+    assert_eq!(
+        f.escrow_client().get(&escrow_id).status,
+        escrow::EscrowStatus::Completed
+    );
+    assert_ttl_refreshed(persistent_ttl(&f, &key), low);
+}
+
+#[test]
+fn duplicate_raise_still_blocks_mapping_below_threshold_and_lookup_refreshes_it() {
+    let f = setup();
+    let (escrow_id, dispute_id) = f.raised();
+    let key = DataKey::EscrowDispute(f.escrow.clone(), escrow_id);
+    let low = age_below_ttl_threshold(&f, &key);
+
+    // The guard still sees the live entry below the refresh threshold. The
+    // failed call rolls back, so its TTL is unchanged.
+    let res = f
+        .dispute_client()
+        .try_raise(&escrow_id, &f.escrow, &f.client, &f.reason());
+    assert!(matches!(res, Err(Ok(DisputeError::AlreadyRaised))));
+    assert_eq!(persistent_ttl(&f, &key), low);
+
+    // A successful lookup refreshes the mapping.
+    assert_eq!(
+        f.dispute_client().dispute_for(&f.escrow, &escrow_id),
+        dispute_id
+    );
+    assert_ttl_refreshed(persistent_ttl(&f, &key), low);
+}
+
+#[test]
+fn archived_entries_return_errors_without_panicking() {
+    let f = setup_panel(2, 1);
+    let (escrow_id, dispute_id) = f.raised();
+    let arbitrator = f.arbitrator();
+    f.dispute_client()
+        .approve(&dispute_id, &arbitrator, &400, &600);
+
+    // Missing mapping: lookup returns NotFound, not a trap.
+    remove_persistent(&f, &DataKey::EscrowDispute(f.escrow.clone(), escrow_id));
+    let res = f.dispute_client().try_dispute_for(&f.escrow, &escrow_id);
+    assert!(matches!(res, Err(Ok(DisputeError::NotFound))));
+
+    // Missing approval: arbitrate sees no vote instead of panicking.
+    remove_persistent(&f, &DataKey::Approval(dispute_id, 0, arbitrator.clone()));
+    let res = f.dispute_client().try_arbitrate(&dispute_id, &400, &600);
+    assert!(matches!(res, Err(Ok(DisputeError::InsufficientApprovals))));
+
+    // Missing dispute data: all paths that load it return NotFound.
+    remove_persistent(&f, &DataKey::Dispute(dispute_id));
+    let res = f.dispute_client().try_get(&dispute_id);
+    assert!(matches!(res, Err(Ok(DisputeError::NotFound))));
+    let res = f.dispute_client().try_arbitrate(&dispute_id, &400, &600);
+    assert!(matches!(res, Err(Ok(DisputeError::NotFound))));
+    let res = f
+        .dispute_client()
+        .try_approve(&dispute_id, &arbitrator, &400, &600);
+    assert!(matches!(res, Err(Ok(DisputeError::NotFound))));
 }
 
 #[test]

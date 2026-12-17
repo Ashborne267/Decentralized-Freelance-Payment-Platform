@@ -132,6 +132,13 @@ growing per-ratee list is deserialized or rewritten.
   escrows buys many votes, but each carries only its own tiny weight, so it
   cannot outweigh a genuinely large job (see the residual risk below).
 
+## Upgrading
+
+`set_code(new_wasm_hash)` upgrades the contract in place (admin only) and emits
+`CodeUpdated`. Install the new wasm first, keep the `DataKey` layout compatible,
+and roll back by calling `set_code` with the previous hash. A deployment that
+predates `set_code` has to be redeployed once to gain it.
+
 ## Storage layout (upgrade note)
 
 The aggregate lives under `DataKey::Aggregate(address)`, and the anti-spam
@@ -168,9 +175,37 @@ Consequences:
 
 This is a mitigation, not a guarantee.
 
-## Rotating the escrow contract
+## Storage TTL and archival behavior
 
-`init` and `set_escrow_contract` accept only a contract address that is not
-the zero address, the admin or the reputation contract itself. A rotation is
-proposed with `set_escrow_contract`, applied with `apply_escrow_contract`
-after 2 days, and can be dropped with `cancel_escrow_contract_change`.
+Reputation persistent entries use the shared TTL policy: refresh when the
+remaining TTL drops below **30 days** (`TTL_THRESHOLD`) and extend to **90 days**
+(`TTL_EXTEND_TO`), measured in ledgers (~17,280 ledgers/day).
+
+| Persistent key | Written by | Refreshed by |
+|----------------|------------|--------------|
+| `Rating(rater, escrow_id)` | `submit` | `get_rating` (view) |
+| `RatingCounted(ratee, rater, escrow_id)` | `submit` | `submit` when the marker already exists (e.g. after a raw `Rating` archives) |
+| `Aggregate(ratee)` | `submit` | `get_aggregate` (view) and `submit` |
+
+Failed calls roll back all state and TTL changes. A duplicate `submit` returns
+`AlreadyRated` without refreshing the `Rating` entry; a successful `get_rating`
+read does refresh it.
+
+Archival and recovery assumptions for indexers:
+
+- Live entries below the refresh threshold remain readable, and a successful
+  read/write extends them back to the 90-day target.
+- An archived `Rating` makes `get_rating` return `NotFound` (no panic). If the
+  `RatingCounted` marker survives, resubmitting the rating restores the raw
+  `Rating` but does **not** increment the aggregate again, so the aggregate
+  cannot be double-counted.
+- An archived `Aggregate` makes `get_aggregate` return the zero aggregate (no
+  panic). Do not rely on a resubmission to rebuild it while `RatingCounted`
+  survives: the surviving marker suppresses the increment. Restore the archived
+  entry with a Stellar Core restore operation, or rebuild from the `Rated`
+  events and raw ratings.
+- If both `Rating` and `RatingCounted` archive, resubmission is accepted as a
+  new counted rating. Restore archived entries before retrying a disputed
+  rating so the anti-double-count marker is present.
+- Tests in `contracts/reputation/src/test.rs` advance the ledger sequence for
+  every key and simulate missing entries to cover archival behavior.

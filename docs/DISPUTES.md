@@ -22,6 +22,8 @@ with a configurable timelock escape hatch if they never do.
 
 2. Either party calls  dispute.raise(escrow_id, escrow_contract, raised_by, reason)
      → verifies via escrow that the escrow is Disputed and raised_by is a party
+     → reason: 1 to 1000 bytes and not only whitespace, else InvalidReason
+       (the API also requires at least 10 characters)
 
 3. At least `threshold` panel members call
        dispute.approve(dispute_id, arbitrator, client_share, freelancer_share)
@@ -58,7 +60,9 @@ with a configurable timelock escape hatch if they never do.
 
 `approve` and `arbitrate` accept a dispute in either `Raised` or `UnderReview`;
 once `Resolved`, both return `InvalidStatus`. A rejected approval (non-panelist,
-negative share, paused) does not change the status.
+bad split, paused) does not change the status. `approve` returns `InvalidShares`
+for a negative share or a split that does not add up to the escrow's remaining
+balance, and `Overflow` if the sum does not fit.
 
 ## Why these choices
 
@@ -83,11 +87,12 @@ negative share, paused) does not change the status.
   admin's signature alone, so a member who lost their keys can still be replaced.
   `remove_arbitrator` refuses to shrink the panel below the threshold (lower it
   first). `dispute.set_threshold` changes only the threshold.
-  `escrow.set_dispute_timeout` changes the positive timeout for future disputes;
+  `escrow.set_dispute_timeout` changes the timeout (at most 365 days) for future disputes;
   already-open disputes keep their recorded deadlines.
 - **Timelock is a genuine escape hatch.** `reclaim_after_dispute_timeout` only
   fires after the deadline, only from `Disputed`, and moves the escrow to
-  `Refunded`. A late ruling then fails `escrow.resolve`'s status check, so funds
+  `Refunded`. `approve` and `arbitrate` then fail with `EscrowNotDisputed`, so
+  late votes are refused. A late ruling also fails `escrow.resolve`'s status check, so funds
   cannot be paid out twice.
 - **Panel reads fail closed.** Clients and the backend read `arbitrators()`,
   `threshold()`, and `panel_version()` directly from the dispute contract. A
@@ -355,12 +360,36 @@ The initial timeout defaults to seven days and is stored in escrow instance
 storage. `escrow.dispute_timeout_seconds()` reads the current value;
 `escrow.set_dispute_timeout(timeout_seconds)` changes it for future disputes.
 
-## Stalled disputes
+## Storage TTL and archival behavior
 
-If the panel never rules, the client can take back the held funds with
-`reclaim_after_dispute_timeout` once the dispute deadline passes. If the
-client has not done so 7 days later, the freelancer can call
-`claim_stalled_dispute`, which splits the held funds equally (the odd unit
-goes to the freelancer), returns the dispute bond and emits `resolved`.
-Whichever call lands first ends the dispute, so a late `arbitrate` or a
-second claim fails and nothing is paid twice.
+Dispute persistent entries use the same TTL policy as escrow: refresh when the
+remaining TTL drops below **30 days** (`TTL_THRESHOLD`) and extend to **90 days**
+(`TTL_EXTEND_TO`), measured in ledgers (~17,280 ledgers/day).
+
+| Persistent key | Written by | Refreshed by |
+|----------------|------------|--------------|
+| `Dispute(dispute_id)` | `raise`, `approve`, `arbitrate` | `get`, and every state change through `approve`/`arbitrate` |
+| `EscrowDispute(escrow_contract, escrow_id)` | `raise` | `dispute_for` (view) |
+| `Approval(dispute_id, panel_version, arbitrator)` | `approve` | `approve` (re-vote) and `arbitrate` while counting approvals |
+
+Failed calls roll back all state and TTL changes. A rejected duplicate `raise`,
+a `NotFound` lookup, or an `InsufficientApprovals` result therefore does not
+refresh any entry; a successful view or mutation does.
+
+Archival and recovery assumptions for indexers:
+
+- Entries expire only when their TTL reaches zero. Until then they stay
+  readable even below the refresh threshold, and a successful read/write
+  brings them back to the 90-day target.
+- If a persistent entry has already archived, `get` and `dispute_for` return
+  `NotFound` and do not panic. `arbitrate` counts only live approval entries:
+  an archived vote is treated as absent (`InsufficientApprovals`), and an
+  archived dispute returns `NotFound`. `approve` returns `NotFound` for an
+  archived dispute.
+- Because the duplicate-guard mapping is a persistent entry, archiving it
+  removes the on-chain `AlreadyRaised` guard. Restore archived ledger entries
+  with a Stellar Core restore operation before retrying, or reconcile from the
+  `Raised` / `Approved` / `DisputeResolved` events. Do not interpret
+  `dispute_for` `NotFound` as proof that no dispute was ever raised.
+- Tests in `contracts/dispute/src/test.rs` advance the ledger sequence to cover
+  every live key and simulate missing entries to cover archival behavior.

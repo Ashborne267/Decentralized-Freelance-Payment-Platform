@@ -159,7 +159,7 @@ Details of the dispute panel and timelock are in
 | escrow | `set_dispute_contract(dispute_contract)` | admin-only; proposes a dispute-contract rotation (2-day timelock) |
 | escrow | `apply_dispute_contract()` | admin-only; applies the pending rotation after the timelock |
 | escrow | `cancel_dispute_contract_change()` | admin-only; cancels the pending rotation |
-| escrow | `set_dispute_timeout(timeout_seconds)` | admin-only; sets the positive timeout used by future disputes |
+| escrow | `set_dispute_timeout(timeout_seconds)` | admin-only; sets the timeout (1 second to 365 days) used by future disputes |
 | escrow | `set_dispute_bond(bond_amount)` | admin-only; refundable bond in token base units (0 disables, default 0) |
 | escrow | `set_max_active_disputes(limit)` | admin-only; per-address concurrent open-dispute limit (0 disables, default 5) |
 | escrow | `forfeit_dispute_bond(escrow_id, recipient)` | admin-only; forfeits a `Disputed` escrow's bond to `recipient` (frivolous dispute) |
@@ -183,9 +183,8 @@ Details of the dispute panel and timelock are in
 | dispute | `set_threshold(threshold)` / `set_panel(arbitrators, threshold)` / `add_arbitrator(arbitrator)` / `remove_arbitrator(arbitrator)` | admin-only panel management; `set_panel` and `remove_arbitrator` bump `panel_version()` |
 | dispute | `get(dispute_id)` / `dispute_for(escrow_contract, escrow_id)` / `arbitrators()` / `threshold()` / `panel_version()` | views |
 | reputation | `init(admin, escrow_contract)` | one-time |
-| reputation | `set_escrow_contract(escrow_contract)` | admin-only; proposes a new trusted escrow contract behind a 2 day timelock |
-| reputation | `apply_escrow_contract()` / `cancel_escrow_contract_change()` | admin-only; applies or drops the pending rotation |
-| reputation | `escrow_contract()` / `pending_escrow_contract()` | views |
+| reputation | `set_escrow_contract(escrow_contract)` | admin-only; rotates the trusted escrow contract |
+| reputation | `set_code(new_wasm_hash)` | admin-only; upgrades the bytecode in place |
 | reputation | `submit(rater, ratee, escrow_id, score)` | verified against escrow; 1–5 |
 | reputation | `get_aggregate(address)` / `get_rating(rater, escrow_id)` | views; aggregate is amount-weighted (see `docs/REPUTATION.md`) |
 

@@ -55,9 +55,9 @@ const DEFAULT_DISPUTE_TIMEOUT_SECONDS: u64 = 7 * 24 * 60 * 60;
 /// deposited funds until a dispute is raised, so `create` caps the distance
 /// between the current ledger time and the requested deadline.
 pub const MAX_ESCROW_DURATION_SECONDS: u64 = 365 * 24 * 60 * 60;
-/// Time after the dispute deadline during which only the client can act,
-/// before the freelancer may settle a stalled dispute.
-pub const STALLED_DISPUTE_GRACE_SECONDS: u64 = 7 * 24 * 60 * 60;
+/// Longest dispute timelock an admin can configure. Bounding it keeps the
+/// deadline arithmetic in `open_dispute` from overflowing.
+pub const MAX_DISPUTE_TIMEOUT_SECONDS: u64 = MAX_ESCROW_DURATION_SECONDS;
 /// Maximum number of milestones per escrow. Keeps every loop within the
 /// Soroban CPU budget and prevents `resolve`/`remaining` from being blocked
 /// by an unbounded list. Must match the cap enforced by the frontend.
@@ -103,6 +103,8 @@ pub enum DataKey {
     DisputeInitiator(u64),
     /// Bond amount currently escrowed for an escrow (0 when none/forfeited).
     DisputeBond(u64),
+    /// The only address `init` accepts as admin, set by the constructor.
+    ExpectedAdmin,
 }
 
 /// A queued dispute-contract rotation awaiting its timelock.
@@ -295,16 +297,14 @@ pub struct DisputeContractCancelled {
     pub cancelled_contract: Address,
 }
 
-/// A ruling settled a milestone that still held funds. `released_before` was
-/// already paid to the freelancer and `settled` was split by the ruling.
+/// Admin changed the dispute timelock applied to future disputes.
 #[contractevent]
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub struct MilestoneSettled {
+pub struct DisputeTimeoutUpdated {
     #[topic]
-    pub escrow_id: u64,
-    pub index: u32,
-    pub released_before: i128,
-    pub settled: i128,
+    pub admin: Address,
+    pub old_timeout: u64,
+    pub new_timeout: u64,
 }
 
 /// Admin upgraded the contract bytecode in place (see `docs/EVENTS.md`).
@@ -325,6 +325,14 @@ pub struct EscrowContract;
 
 #[contractimpl]
 impl EscrowContract {
+    /// Runs inside the deploy transaction and records who may call `init`, so
+    /// nobody else can claim a freshly deployed contract in between.
+    pub fn __constructor(env: Env, admin: Address) {
+        env.storage()
+            .instance()
+            .set(&DataKey::ExpectedAdmin, &admin);
+    }
+
     /// One-time initialization.
     ///
     /// - `admin`            – address allowed to rotate the dispute contract.
@@ -335,6 +343,10 @@ impl EscrowContract {
         admin.require_auth();
         if env.storage().instance().has(&DataKey::Admin) {
             return Err(EscrowError::AlreadyInitialized);
+        }
+        let expected: Option<Address> = env.storage().instance().get(&DataKey::ExpectedAdmin);
+        if expected != Some(admin.clone()) {
+            return Err(EscrowError::Unauthorized);
         }
         Self::validate_dispute_contract(&env, &admin, &dispute_contract)?;
         env.storage().instance().set(&DataKey::Admin, &admin);
@@ -357,13 +369,25 @@ impl EscrowContract {
             .get(&DataKey::Admin)
             .ok_or(EscrowError::NotInitialized)?;
         admin.require_auth();
-        if timeout_seconds == 0 {
+        if timeout_seconds == 0 || timeout_seconds > MAX_DISPUTE_TIMEOUT_SECONDS {
             return Err(EscrowError::InvalidDisputeTimeout);
         }
+        let old_timeout: u64 = env
+            .storage()
+            .instance()
+            .get(&DataKey::DisputeTimeoutSeconds)
+            .unwrap_or(DEFAULT_DISPUTE_TIMEOUT_SECONDS);
         env.storage()
             .instance()
             .set(&DataKey::DisputeTimeoutSeconds, &timeout_seconds);
         Self::extend_instance(&env);
+
+        DisputeTimeoutUpdated {
+            admin,
+            old_timeout,
+            new_timeout: timeout_seconds,
+        }
+        .publish(&env);
         Ok(())
     }
 
