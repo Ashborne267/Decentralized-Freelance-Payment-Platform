@@ -828,6 +828,7 @@ export function startDeadLetterRetryWorker(options?: {
  */
 export const EVENT_TOPIC_FIELDS: Record<string, string[]> = {
   milestone_released: ["escrow_id"],
+  milestone_settled: ["escrow_id"],
   milestone_reclaimed: ["escrow_id"],
   milestone_refunded: ["escrow_id"],
   cancelled: ["escrow_id"],

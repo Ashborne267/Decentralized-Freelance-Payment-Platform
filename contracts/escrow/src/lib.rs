@@ -292,6 +292,18 @@ pub struct DisputeContractCancelled {
     pub cancelled_contract: Address,
 }
 
+/// A ruling settled a milestone that still held funds. `released_before` was
+/// already paid to the freelancer and `settled` was split by the ruling.
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct MilestoneSettled {
+    #[topic]
+    pub escrow_id: u64,
+    pub index: u32,
+    pub released_before: i128,
+    pub settled: i128,
+}
+
 /// Admin upgraded the contract bytecode in place (see `docs/EVENTS.md`).
 #[contractevent]
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -1117,6 +1129,19 @@ impl EscrowContract {
                 .milestones
                 .get(i)
                 .ok_or(EscrowError::MilestoneIndexOutOfBounds)?;
+            if !m.released {
+                // Published first: the overwrite below loses the prior amount.
+                MilestoneSettled {
+                    escrow_id,
+                    index: i,
+                    released_before: m.released_amount,
+                    settled: m
+                        .amount
+                        .checked_sub(m.released_amount)
+                        .ok_or(EscrowError::Overflow)?,
+                }
+                .publish(&env);
+            }
             m.released = true;
             m.released_amount = m.amount;
             escrow.milestones.set(i, m);
@@ -1613,3 +1638,6 @@ pub fn validate_resolution_split(
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod hardening_test;
