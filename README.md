@@ -165,7 +165,10 @@ state machine, cross-contract calls, and the backend's role — see
 | Function | Purpose |
 |----------|---------|
 | `init(admin, escrow_contract)` | One-shot setup |
-| `set_escrow_contract(escrow_contract)` | Admin-only, for rotating the trusted escrow contract |
+| `set_escrow_contract(escrow_contract)` | Admin-only; proposes a new trusted escrow contract (takes effect after 2 days) |
+| `apply_escrow_contract()` | Admin-only; applies the pending escrow contract once the timelock has elapsed |
+| `cancel_escrow_contract_change()` | Admin-only; cancels a pending escrow contract rotation |
+| `escrow_contract()` / `pending_escrow_contract()` | View: the trusted escrow contract and any pending rotation |
 | `submit(rater, ratee, escrow_id, score)` | 1–5 rating for a `Completed` job, one per pair per job |
 | `get_aggregate(address)` | Amount-weighted `{ total_score, weight, count }` |
 | `get_rating(rater, escrow_id)` | A single rating |

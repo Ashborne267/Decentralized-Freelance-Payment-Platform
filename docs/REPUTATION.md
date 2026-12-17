@@ -167,3 +167,10 @@ Consequences:
   follow-up.
 
 This is a mitigation, not a guarantee.
+
+## Rotating the escrow contract
+
+`init` and `set_escrow_contract` accept only a contract address that is not
+the zero address, the admin or the reputation contract itself. A rotation is
+proposed with `set_escrow_contract`, applied with `apply_escrow_contract`
+after 2 days, and can be dropped with `cancel_escrow_contract_change`.

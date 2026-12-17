@@ -851,6 +851,9 @@ export const EVENT_TOPIC_FIELDS: Record<string, string[]> = {
   dispute_contract_updated: ["admin"],
   dispute_contract_proposed: ["admin"],
   dispute_contract_cancelled: ["admin"],
+  escrow_contract_proposed: ["admin"],
+  escrow_contract_updated: ["admin"],
+  escrow_contract_cancelled: ["admin"],
 };
 
 /**

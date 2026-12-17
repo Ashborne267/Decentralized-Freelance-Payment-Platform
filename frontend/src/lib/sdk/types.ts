@@ -163,4 +163,7 @@ export enum ReputationErrorCode {
   Unauthorized = 8,
   InvalidRatee = 9,
   Overflow = 10,
+  InvalidEscrowContract = 12,
+  NoPendingEscrowContract = 13,
+  EscrowContractTimelockActive = 14,
 }

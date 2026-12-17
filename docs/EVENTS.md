@@ -213,6 +213,9 @@ Data fields are listed in declaration order (map keys are field-name symbols).
 | Rust type | topic0 (`Symbol`) | topic1 (`#[topic]`) | data fields | Trigger / state transition |
 |-----------|-------------------|---------------------|-------------|----------------------------|
 | `Rated` | `rated` | `escrow_id: u64` | `rater: Address`, `ratee: Address`, `score: u32`, `count: u64`, `total_score: u64` | `submit` — client or freelancer rates the counterparty on a `Completed` escrow; records one-time `(escrow_id, rater)` rating and updates the ratee's weighted aggregate. |
+| `EscrowContractProposed` | `escrow_contract_proposed` | `admin: Address` | `new_contract: Address`, `effective_at: u64` | `set_escrow_contract`: admin proposes a new trusted escrow contract. |
+| `EscrowContractUpdated` | `escrow_contract_updated` | `admin: Address` | `old_contract: Address`, `new_contract: Address` | `apply_escrow_contract`: admin applies the proposal once the 2 day timelock has passed. |
+| `EscrowContractCancelled` | `escrow_contract_cancelled` | `admin: Address` | `cancelled_contract: Address` | `cancel_escrow_contract_change`: admin drops a pending proposal. |
 
 `count` and `total_score` are the ratee's **weighted** aggregate after this rating
 (see [`REPUTATION.md`](./REPUTATION.md)); `total_score` is `sum(score * weight)`
